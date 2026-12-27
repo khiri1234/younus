@@ -55,6 +55,8 @@ input[type=color]{height:44px;padding:4px 6px;cursor:pointer}
 .owner{margin-top:22px;border-top:1px solid var(--line);padding-top:14px}
 .owner summary{cursor:pointer;font-size:14px;font-weight:600;color:var(--green)}
 .urow{display:flex;align-items:center;justify-content:space-between;gap:10px;background:var(--cream);border:1px solid var(--line);border-radius:12px;padding:10px 14px}
+.keywarn{background:#fff4dc;border:1.5px solid var(--gold2);border-radius:12px;padding:12px 14px;margin-bottom:12px;font-size:14px;color:#5a4300}
+.urow.stale{border-color:#e8c7c0;background:#fdf3f0}
 .urow b{font-size:15px}.urow .tag{margin-left:8px}
 .err{color:var(--red);font-size:14px;margin-top:10px;min-height:20px}
 
@@ -194,6 +196,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
     <div class="card" style="max-width:720px">
       <b style="color:var(--green);display:block;margin-bottom:4px">People who can sign in</b>
       <p class="hint" style="margin-bottom:12px"><b>Admin</b>: everything, including shop settings, categories, deleting products and managing users. <b>Staff</b>: add and edit products, prices and photos, and hide items — but can't delete products or change settings, categories or users. Changes here are saved straight away; a new user can sign in about a minute later.</p>
+      <div id="keyWarn" class="keywarn" hidden></div>
       <div id="userList" class="list"></div>
     </div>
     <div class="card" style="max-width:720px;margin-top:16px">
@@ -318,12 +321,18 @@ async function deriveKey(pw, salt, iter){
   const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pw), "PBKDF2", false, ["deriveKey"]);
   return crypto.subtle.deriveKey({name:"PBKDF2", salt, iterations:iter, hash:"SHA-256"}, base, {name:"AES-GCM", length:256}, false, ["encrypt","decrypt"]);
 }
+let KFP = "";   // short fingerprint of the GitHub key in use, to spot accounts made with an older key
+async function keyFp(){
+  if(!KFP && TOKEN){ const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("younus-kf|"+TOKEN)); KFP = [...new Uint8Array(d)].slice(0,8).map(x=>x.toString(16).padStart(2,"0")).join("") }
+  return KFP;
+}
 async function sealToken(u, role, pw){
   const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12)), iter = 600000;
   const rec = {u, role, iter, salt:b64e(salt), iv:b64e(iv)};
   const key = await deriveKey(pw, salt, iter);
   rec.ct = b64e(await crypto.subtle.encrypt({name:"AES-GCM", iv, additionalData:aad(rec)}, key, new TextEncoder().encode(TOKEN)));
   rec.added = new Date().toISOString().slice(0,10);
+  rec.kf = await keyFp();
   return rec;
 }
 async function openToken(rec, pw){
@@ -356,7 +365,7 @@ async function userLogin(e){
   }catch(err){
     TOKEN = "";
     $("uErr").textContent = err.message === "bad" ? "Wrong username or password." :
-      (err.status === 401 || err.status === 403) ? "Your account is set up, but the website's GitHub key has expired or changed. Ask the owner to set up your account again." : err.message;
+      (err.status === 401 || err.status === 403) ? "Your password is right, but the website's GitHub key has expired or been replaced. Ask the owner to sign in with the new GitHub key and click “Update key” next to your name in the Users tab." : err.message;
   }finally{ $("uBtn").disabled = false }
 }
 
@@ -393,7 +402,10 @@ function applyRole(){
   document.querySelectorAll("[data-admin]").forEach(el => el.hidden = !isAdmin());
   if(!isAdmin()) document.querySelector('.tab[data-tab="products"]').click();
   renderProducts();
-  if(isAdmin()) loadUsers();
+  if(isAdmin()) keyFp().then(loadUsers).then(() => {
+    const n = ACC.users.filter(r => r.kf !== KFP).length;
+    if(n) toast(`${n} user${n===1?"":"s"} need${n===1?"s":""} updating to the new GitHub key — see the Users tab.`, true);
+  });
 }
 (async()=>{
   let t=null, s=null;
@@ -640,11 +652,14 @@ async function loadUsers(){
   renderUsers();
 }
 function renderUsers(){
-  $("userList").innerHTML = ACC.users.length ? ACC.users.map(r => `<div class="urow">
-      <div><b>${esc(r.u)}</b><span class="tag">${r.role === "admin" ? "Admin" : "Staff"}</span>${r.u === WHO ? '<span class="tag">You</span>' : ""}
+  const stale = ACC.users.filter(r => r.kf !== KFP);
+  $("keyWarn").hidden = !stale.length;
+  $("keyWarn").innerHTML = stale.length ? `<b>⚠️ ${stale.length} user${stale.length===1?"":"s"} can't sign in</b> — their login was set up with an older GitHub key. Click <b>Update key</b> next to each name and type a password for them (you can reuse their old one). It takes effect in about a minute.` : "";
+  $("userList").innerHTML = ACC.users.length ? ACC.users.map(r => { const old = r.kf !== KFP; return `<div class="urow${old?" stale":""}">
+      <div><b>${esc(r.u)}</b><span class="tag">${r.role === "admin" ? "Admin" : "Staff"}</span>${r.u === WHO ? '<span class="tag">You</span>' : ""}${old?'<span class="tag off">Needs new key</span>':""}
         <div class="meta">Added ${esc(r.added || "")}</div></div>
-      <div class="acts"><button class="btn btn-line btn-sm" onclick="resetPassword('${esc(r.u)}')">Change password</button>
-        <button class="btn btn-red btn-sm" onclick="removeUser('${esc(r.u)}')">Remove</button></div></div>`).join("")
+      <div class="acts">${old?`<button class="btn btn-gold btn-sm" onclick="resetPassword('${esc(r.u)}',true)">Update key</button>`:`<button class="btn btn-line btn-sm" onclick="resetPassword('${esc(r.u)}')">Change password</button>`}
+        <button class="btn btn-red btn-sm" onclick="removeUser('${esc(r.u)}')">Remove</button></div></div>` }).join("")
     : `<div class="empty">No users yet. Add the first one below.</div>`;
 }
 async function saveUsers(change, message){
@@ -670,15 +685,15 @@ async function addUser(e){
   const ok = await saveUsers(acc => { if(acc.users.some(r => r.u === u)) throw new Error("that username already exists"); acc.users.push(rec) }, `Admin: add user ${u}`);
   if(ok){ e.target.reset(); toast(`${u} added — they can sign in in about a minute.`) }
 }
-async function resetPassword(u){
-  const p1 = prompt(`New password for ${u} (at least 10 characters):`); if(p1 === null) return;
+async function resetPassword(u, rekey){
+  const p1 = prompt(rekey ? `Type a password for ${u} (at least 10 characters). You can use their old password again — this just connects their login to the new GitHub key.` : `New password for ${u} (at least 10 characters):`); if(p1 === null) return;
   if(p1.length < 10) return toast("Password must be at least 10 characters.", true);
   if(prompt("Type the new password again:") !== p1) return toast("The two passwords don't match.", true);
   const old = ACC.users.find(r => r.u === u); if(!old) return;
   $("busy").textContent = "Securing…"; $("busy").classList.add("on");
   const rec = await sealToken(u, old.role, p1);
   if(await saveUsers(acc => { const i = acc.users.findIndex(r => r.u === u); if(i < 0) throw new Error("user not found"); acc.users[i] = rec }, `Admin: change password for ${u}`))
-    toast(`Password changed for ${u}.`);
+    toast(rekey ? `${u} is updated — they can sign in again in about a minute.` : `Password changed for ${u}.`);
 }
 async function removeUser(u){
   if(!confirm(u === WHO ? "Remove your own account? You'll need the GitHub key or another admin to get back in." : `Remove ${u}? They won't be able to sign in any more.`)) return;
